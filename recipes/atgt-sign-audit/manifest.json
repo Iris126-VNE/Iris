@@ -1,0 +1,11 @@
+{
+  "id": "atgt-sign-audit",
+  "version": "1.0.0",
+  "title": "Kiểm kê đối tượng Biển báo / ATGT (FamilyInstance)",
+  "summary": "Quét các FamilyInstance theo từ khóa lọc (mặc định BIENBAO / SIGN / ATGT), xuất ID, Family, Type, tọa độ (m), Comments và Mark.",
+  "effects": "read_only",
+  "units": "m",
+  "minRevitYear": 2022,
+  "transactionMode": "read_only",
+  "keywords": ["atgt", "bien bao", "sign", "qcvn 41", "audit", "kiem ke"]
+}

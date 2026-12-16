@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import type { CatalogGroupDef, CatalogToolDef, ChangeRecord, CompactDeltaResult } from "./types.js";
 
 export const CATALOG_GROUPS: CatalogGroupDef[] = [
-  { id: "context", title: "Context", description: "Session health, open documents, selection and workspace state." },
+  { id: "context", title: "Context", description: "Session health, open documents, undo, cancel and workspace state." },
   { id: "query", title: "Query", description: "Inspect elements, model queries, levels, grids and spatial data." },
   { id: "parameter", title: "Parameter", description: "Read and batch-update element parameters safely." },
   { id: "authoring", title: "Authoring", description: "Place families and create project elements safely." },
+  { id: "exchange", title: "Exchange", description: "Vector PDF sheet exports and data exchange." },
+  { id: "scripting", title: "Scripting", description: "Full Revit API execution via Roslyn C# scripts and verified recipes." },
   { id: "automation", title: "Automation", description: "Multi-step transactional batch execution with $from references." }
 ];
 
@@ -124,6 +126,64 @@ export const CATALOG_TOOLS: CatalogToolDef[] = [
     }
   },
   {
+    name: "csharp_run",
+    group: "scripting",
+    description: "Compile and run inline C# directly inside Revit (full Revit API) with Doc, UiApp, Elements<T>(), Arg<T>(), Print, Transact, one undo, dry_run rollback, dialog and failure policies.",
+    permissionLevel: "mutate",
+    documentScope: "document",
+    supportsDryRun: true,
+    keywords: ["csharp", "c#", "roslyn", "script", "api", "crevit", "chay code"],
+    payloadSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["code"],
+      properties: {
+        code: { type: "string", minLength: 1 },
+        args: { type: "object" },
+        spec: { type: "object" },
+        transactionMode: { type: "string", enum: ["auto", "manual", "read_only", "none"], default: "auto" },
+        transactionName: { type: "string" },
+        dialogPolicy: { type: "string", enum: ["dismiss", "strict", "off"], default: "dismiss" },
+        failurePolicy: { type: "string", enum: ["rollback", "resolve", "off"], default: "resolve" },
+        allowNoDocument: { type: "boolean", default: false }
+      }
+    }
+  },
+  {
+    name: "export_pdf",
+    group: "exchange",
+    description: "Export Revit sheets to Vector PDF using Revit native PDFExportOptions API.",
+    permissionLevel: "file_lifecycle",
+    documentScope: "document",
+    supportsDryRun: false,
+    keywords: ["pdf", "export", "sheet", "in ban ve", "xuat pdf"],
+    payloadSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["outputFolder"],
+      properties: {
+        outputFolder: { type: "string", minLength: 1 },
+        sheetNumbers: { type: "array", items: { type: "string" } },
+        sheetIds: { type: "array", items: { type: "integer" } },
+        allSheets: { type: "boolean", default: false },
+        combine: { type: "boolean", default: false },
+        fileName: { type: "string" },
+        color: { type: "string", enum: ["color", "gray", "black_line"], default: "color" },
+        raster: { type: "boolean", default: false }
+      }
+    }
+  },
+  {
+    name: "undo",
+    group: "context",
+    description: "Post one Revit Undo command on the active Revit session.",
+    permissionLevel: "mutate",
+    documentScope: "session",
+    supportsDryRun: false,
+    keywords: ["undo", "hoan tac", "ctrl+z"],
+    payloadSchema: { type: "object", additionalProperties: false, properties: {} }
+  },
+  {
     name: "batch_execute_safe",
     group: "automation",
     description: "Execute multiple catalog tools in one TransactionGroup, supporting $from references between steps.",
@@ -192,6 +252,11 @@ export function buildAdvertisedInputSchema(tool: CatalogToolDef): Record<string,
   }
 
   if (tool.permissionLevel !== "read") {
+    properties.allowUnmanaged = {
+      type: "boolean",
+      default: false,
+      description: "Set true to allow mutating a user-opened Revit session."
+    };
     properties.expectedContext = {
       type: "string",
       description: "Optional document context fingerprint to prevent conflicting edits."

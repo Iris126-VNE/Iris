@@ -137,6 +137,14 @@ export class ConnectorRelay {
     });
   }
 
+  sendCancel(instanceId: string, callId: string): boolean {
+    const ws = this.sockets.get(instanceId);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    const msg: HubToConnectorMessage = { type: "cancel_request", callId };
+    ws.send(JSON.stringify(msg));
+    return true;
+  }
+
   async dispatchCall(params: {
     callId: string;
     tenantId: string;
@@ -146,7 +154,9 @@ export class ConnectorRelay {
     documentKey?: string;
     isMutation: boolean;
     dryRun?: boolean;
+    allowUnmanaged?: boolean;
     expectedContext?: string;
+    timeoutMs?: number;
     payload: Record<string, unknown>;
   }): Promise<{ full: McpCallResultEnvelope; compact: McpCallResultEnvelope }> {
     const ws = this.sockets.get(params.instanceId);
@@ -187,7 +197,7 @@ export class ConnectorRelay {
       };
 
       const compact: McpCallResultEnvelope =
-        params.isMutation && res.status === "succeeded"
+        params.isMutation && res.status === "succeeded" && params.tool !== "csharp_run"
           ? {
               ...full,
               result: projectCompactDelta(res.changes, res.checkpointName, res.warningsCount ?? 0)
@@ -197,13 +207,17 @@ export class ConnectorRelay {
       return { full, compact };
     };
 
+    const effectiveTimeoutMs = Math.min(Math.max(params.timeoutMs ?? this.config.callTimeoutMs, 1000), 300_000);
+
     const reqMsg: HubToConnectorMessage = {
       type: "call_request",
       callId: params.callId,
       tool: params.tool,
       documentKey: params.documentKey,
       dryRun: params.dryRun,
+      allowUnmanaged: params.allowUnmanaged,
       expectedContext: params.expectedContext,
+      timeoutMs: effectiveTimeoutMs,
       payload: params.payload
     };
 
@@ -226,7 +240,7 @@ export class ConnectorRelay {
           documentKey: params.documentKey
         };
         resolve({ full: inProgress, compact: inProgress });
-      }, this.config.callTimeoutMs);
+      }, effectiveTimeoutMs);
 
       this.pending.set(params.callId, {
         timer,

@@ -10,6 +10,7 @@ export interface HubConfig {
   resultRetentionMs: number;
   partByteLimit: number;
   knowledgeDir: string;
+  recipesDir: string;
 }
 
 function parseApiKeys(raw: string | undefined): Map<string, string> {
@@ -30,9 +31,10 @@ export function loadConfig(): HubConfig {
     host: process.env.HOST ?? "0.0.0.0",
     apiKeys: parseApiKeys(process.env.API_KEYS),
     heartbeatTimeoutMs: Number(process.env.HEARTBEAT_TIMEOUT_MS ?? 45_000),
-    callTimeoutMs: Number(process.env.CALL_TIMEOUT_MS ?? 25_000),
+    callTimeoutMs: Number(process.env.CALL_TIMEOUT_MS ?? 60_000),
     resultRetentionMs: Number(process.env.RESULT_RETENTION_MS ?? 30 * 60_000),
     partByteLimit: Number(process.env.PART_BYTE_LIMIT ?? 20_000),
-    knowledgeDir: process.env.KNOWLEDGE_DIR ?? path.resolve(process.cwd(), "../../knowledge")
+    knowledgeDir: process.env.KNOWLEDGE_DIR ?? path.resolve(process.cwd(), "../../knowledge"),
+    recipesDir: process.env.RECIPES_DIR ?? path.resolve(process.cwd(), "../../recipes")
   };
 }

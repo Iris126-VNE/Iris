@@ -1,9 +1,5 @@
 /**
- * End-to-end smoke test against a running Hub Server + Mock Connector.
- * Usage:
- *   1. Terminal 1: npm run dev:hub
- *   2. Terminal 2: npm run mock:connector
- *   3. Terminal 3: npm run test:e2e
+ * End-to-end smoke test against a running Hub Server + Mock Connector (Iris v2.0).
  */
 
 const HUB_URL = process.env.HUB_URL ?? "http://localhost:8765/mcp";
@@ -40,32 +36,65 @@ async function rpc(method: string, params: Record<string, unknown> = {}) {
 }
 
 async function main() {
-  console.log("1. Listing Hub MCP tools (Door Pattern)...");
+  console.log("1. Listing Hub MCP tools (Door + cRevit Native surface)...");
   const listRes = await rpc("tools/list");
-  console.log("   Exposed tools:", listRes.result.tools.map((t: any) => t.name));
-
-  console.log("2. Calling revit_list_instances...");
-  const instRes = await rpc("tools/call", { name: "revit_list_instances", arguments: {} });
-  const instData = JSON.parse(instRes.result.content[0].text);
-  console.log("   Instances:", instData.instances.length);
-  if (instData.instances.length === 0) {
-    throw new Error("No connector online. Start mock-connector first.");
+  const names = listRes.result.tools.map((t: any) => t.name);
+  console.log("   Exposed tools:", names);
+  for (const reqTool of ["revit_health", "revit_csharp_run", "revit_batch", "revit_export_pdf", "revit_undo", "revit_cancel", "revit_recipe_find", "revit_recipe_run"]) {
+    if (!names.includes(reqTool)) throw new Error(`Missing expected tool: ${reqTool}`);
   }
 
-  const inst = instData.instances[0];
+  console.log("2. Calling revit_health...");
+  const healthRes = await rpc("tools/call", { name: "revit_health", arguments: {} });
+  const healthData = JSON.parse(healthRes.result.content[0].text);
+  if (healthData.instances.length === 0) throw new Error("No connector online.");
+  const inst = healthData.instances[0];
   const docKey = inst.openDocuments[0].documentKey;
+  console.log("   Online instance:", inst.instanceId);
 
-  console.log("3. Calling revit_call -> level_list...");
-  const levelRes = await rpc("tools/call", {
-    name: "revit_call",
+  console.log("3. Testing unmanaged mutation guard on revit_csharp_run...");
+  const guardRes = await rpc("tools/call", {
+    name: "revit_csharp_run",
+    arguments: { code: "return 42;", transaction_mode: "auto" }
+  });
+  const guardData = JSON.parse(guardRes.result.content[0].text);
+  if (guardData.statusCode !== "UNMANAGED_MUTATION_REFUSED") {
+    throw new Error(`Expected UNMANAGED_MUTATION_REFUSED, got ${guardData.statusCode}`);
+  }
+
+  console.log("4. Testing revit_csharp_run (read_only)...");
+  const csRes = await rpc("tools/call", {
+    name: "revit_csharp_run",
+    arguments: { code: "return Elements<Level>().Count();", transaction_mode: "read_only" }
+  });
+  const csData = JSON.parse(csRes.result.content[0].text);
+  if (csData.status !== "succeeded") throw new Error(`csharp_run failed: ${JSON.stringify(csData)}`);
+
+  console.log("5. Testing revit_recipe_find & revit_recipe_run...");
+  const findRes = await rpc("tools/call", { name: "revit_recipe_find", arguments: { query: "atgt" } });
+  const findData = JSON.parse(findRes.result.content[0].text);
+  if (findData.recipes.length === 0) throw new Error("No ATGT recipe found.");
+
+  const runRecRes = await rpc("tools/call", {
+    name: "revit_recipe_run",
+    arguments: { id: "atgt-sign-audit", spec: { units: "m", filter: "BIENBAO" } }
+  });
+  const runRecData = JSON.parse(runRecRes.result.content[0].text);
+  if (runRecData.status !== "succeeded") throw new Error(`recipe_run failed: ${JSON.stringify(runRecData)}`);
+
+  console.log("6. Testing revit_batch & revit_export_pdf & revit_call...");
+  const batchRes = await rpc("tools/call", {
+    name: "revit_batch",
     arguments: {
-      tool: "level_list",
-      arguments: { instanceId: inst.instanceId, documentKey: docKey, payload: {} }
+      steps: [
+        { ref: "s1", op: "tool_call", payload: { tool: "level_list", payload: {} } },
+        { ref: "s2", op: "csharp_run", payload: { code: "return 1;", transactionMode: "read_only" } }
+      ]
     }
   });
-  console.log("   Levels:", levelRes.result.content[0].text);
+  const batchData = JSON.parse(batchRes.result.content[0].text);
+  if (batchData.status !== "succeeded") throw new Error(`revit_batch failed: ${JSON.stringify(batchData)}`);
 
-  console.log("4. Calling revit_call -> parameter_batch_set_safe (compact_delta + idempotencyKey)...");
   const mutRes = await rpc("tools/call", {
     name: "revit_call",
     arguments: {
@@ -78,8 +107,10 @@ async function main() {
       }
     }
   });
-  console.log("   Mutation compact_delta:", mutRes.result.content[0].text);
-  console.log("E2E smoke test PASSED.");
+  const mutData = JSON.parse(mutRes.result.content[0].text);
+  if (mutData.status !== "succeeded") throw new Error(`parameter_batch_set_safe failed: ${JSON.stringify(mutData)}`);
+
+  console.log("Iris v2.0 E2E smoke test PASSED.");
 }
 
 main().catch((err) => {

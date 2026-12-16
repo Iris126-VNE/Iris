@@ -144,7 +144,13 @@ export type HubToConnectorMessage =
       documentKey?: string;
       dryRun?: boolean;
       expectedContext?: string;
+      allowUnmanaged?: boolean;
+      timeoutMs?: number;
       payload: Record<string, unknown>;
+    }
+  | {
+      type: "cancel_request";
+      callId: string;
     }
   | {
       type: "ping";

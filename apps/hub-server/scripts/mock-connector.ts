@@ -61,13 +61,18 @@ ws.on("message", (raw) => {
     return;
   }
 
+  if (msg.type === "cancel_request") {
+    console.log(`[mock-connector] Received cancel_request for callId=${msg.callId}`);
+    return;
+  }
+
   if (msg.type === "call_request") {
     console.log(`[mock-connector] Executing tool=${msg.tool} callId=${msg.callId} dryRun=${Boolean(msg.dryRun)}`);
     let result: unknown = { echo: msg.payload };
     let changes: ConnectorToHubMessage extends { type: "call_result" } ? never : any = undefined;
 
     if (msg.tool === "session_get_health") {
-      result = { ok: true, revitYear: 2025, queueDepth: 0 };
+      result = { ok: true, revitYear: 2025, queueDepth: 0, engine: "iris-crevit-v2-mock" };
     } else if (msg.tool === "document_list_open") {
       result = { documents: openDocuments };
     } else if (msg.tool === "level_list") {
@@ -77,6 +82,24 @@ ws.on("message", (raw) => {
           { id: 312, name: "Level 2", elevationMeter: 3.6 }
         ]
       };
+    } else if (msg.tool === "csharp_run") {
+      result = {
+        value: { mockExecuted: true, codeLength: String(msg.payload.code ?? "").length },
+        prints: ["mock-print"],
+        warnings: [],
+        dryRun: Boolean(msg.dryRun || msg.payload.transactionMode === "read_only"),
+        transactionMode: msg.payload.transactionMode ?? "auto"
+      };
+    } else if (msg.tool === "export_pdf") {
+      result = {
+        exported: true,
+        sheetCount: 1,
+        sheetNumbers: ["A101"],
+        outputFolder: msg.payload.outputFolder,
+        files: [{ path: `${msg.payload.outputFolder}\\A101.pdf`, sizeBytes: 12345 }]
+      };
+    } else if (msg.tool === "undo") {
+      result = { posted: true };
     } else if (msg.tool === "parameter_batch_set_safe") {
       const updates = Array.isArray(msg.payload.updates) ? msg.payload.updates : [];
       const ids = updates.map((u: any) => Number(u.elementId)).filter((n) => !Number.isNaN(n));

@@ -1,0 +1,11 @@
+{
+  "id": "model-overview",
+  "version": "1.0.0",
+  "title": "Tổng quan mô hình Revit (Levels, Grids, Sheets, Category counts)",
+  "summary": "Đọc nhanh cấu trúc file Revit đang mở: danh sách Level (m), Grid, Sheet, và thống kê số lượng đối tượng theo Category.",
+  "effects": "read_only",
+  "units": "m",
+  "minRevitYear": 2022,
+  "transactionMode": "read_only",
+  "keywords": ["overview", "tong quan", "audit", "level", "grid", "sheet", "category"]
+}

@@ -48,7 +48,7 @@ public sealed class HubWebSocketClient : IDisposable
                     instanceId = _instanceId,
                     revitYear = _revitYear,
                     machineAlias = _settings.MachineAlias,
-                    catalogVersion = "connector-v1",
+                    catalogVersion = "connector-v2",
                     supportedTools = _dispatcher.SupportedTools,
                     openDocuments = docs
                 }, ct);
@@ -113,17 +113,29 @@ public sealed class HubWebSocketClient : IDisposable
             var text = Encoding.UTF8.GetString(ms.ToArray());
             using var doc = JsonDocument.Parse(text);
             if (!doc.RootElement.TryGetProperty("type", out var typeProp)) continue;
+            var msgType = typeProp.GetString();
 
-            if (typeProp.GetString() == "call_request")
+            if (msgType == "cancel_request")
+            {
+                var cancelId = doc.RootElement.TryGetProperty("callId", out var cid) ? (cid.GetString() ?? "") : "";
+                if (!string.IsNullOrEmpty(cancelId))
+                {
+                    _dispatcher.CancelCall(cancelId);
+                }
+                continue;
+            }
+
+            if (msgType == "call_request")
             {
                 var callId = doc.RootElement.GetProperty("callId").GetString() ?? "";
                 var tool = doc.RootElement.GetProperty("tool").GetString() ?? "";
                 var docKey = doc.RootElement.TryGetProperty("documentKey", out var dk) ? dk.GetString() : null;
                 var dryRun = doc.RootElement.TryGetProperty("dryRun", out var dr) && dr.GetBoolean();
+                var allowUnmanaged = doc.RootElement.TryGetProperty("allowUnmanaged", out var au) && au.GetBoolean();
                 var payloadJson = doc.RootElement.TryGetProperty("payload", out var pl) ? pl.GetRawText() : "{}";
 
                 var reply = await _dispatcher.EnqueueAndExecuteAsync(
-                    new RevitCallCommand(callId, tool, docKey, dryRun, payloadJson),
+                    new RevitCallCommand(callId, tool, docKey, dryRun, allowUnmanaged, payloadJson),
                     ct);
 
                 await SendJsonAsync(ws, reply, ct);

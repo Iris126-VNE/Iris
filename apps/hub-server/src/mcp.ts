@@ -5,9 +5,11 @@ import {
   buildAdvertisedInputSchema,
   CATALOG_GROUPS,
   CATALOG_TOOLS,
-  type McpCallResultEnvelope
+  type McpCallResultEnvelope,
+  type RevitInstanceInfo
 } from "@revit-mcp/protocol";
 import type { KnowledgeBase } from "./knowledge.js";
+import type { RecipeRegistry } from "./recipes.js";
 import type { ConnectorRelay } from "./relay.js";
 import type { HubStore } from "./store.js";
 
@@ -17,18 +19,133 @@ function asJsonText(obj: unknown) {
   };
 }
 
+function nextCallId(): string {
+  return `call_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
 export function createTenantMcpServer(deps: {
   tenantId: string;
   store: HubStore;
   relay: ConnectorRelay;
   knowledge: KnowledgeBase;
+  recipes: RecipeRegistry;
 }): McpServer {
-  const { tenantId, store, relay, knowledge } = deps;
+  const { tenantId, store, relay, knowledge, recipes } = deps;
 
   const server = new McpServer({
-    name: "revit-mcp-hub",
-    version: "0.1.0"
+    name: "iris-revit-mcp",
+    version: "0.2.0"
   });
+
+  function resolveTargetInstance(instanceId?: string): { instance?: RevitInstanceInfo; error?: string } {
+    if (instanceId) {
+      const inst = store.getInstanceForTenant(tenantId, instanceId);
+      if (!inst || !inst.channelBound) {
+        return { error: `INSTANCE_OFFLINE: Instance '${instanceId}' is not connected.` };
+      }
+      return { instance: inst };
+    }
+    const online = store.listInstancesForTenant(tenantId, false);
+    if (online.length === 0) {
+      return { error: "INSTANCE_OFFLINE: No connected Revit instance. Open Revit with Iris Connector." };
+    }
+    if (online.length > 1) {
+      return {
+        error: `MULTIPLE_INSTANCES: ${online.length} Revit instances are online (${online.map((i) => i.instanceId).join(", ")}). Pass instanceId explicitly.`
+      };
+    }
+    return { instance: online[0] };
+  }
+
+  function resolveDocumentKey(inst: RevitInstanceInfo, documentOrKey?: string): string | undefined {
+    if (documentOrKey) {
+      const byKey = inst.openDocuments.find((d) => d.documentKey.toLowerCase() === documentOrKey.toLowerCase());
+      if (byKey) return byKey.documentKey;
+      const byTitle = inst.openDocuments.find((d) => d.title.toLowerCase() === documentOrKey.toLowerCase());
+      if (byTitle) return byTitle.documentKey;
+      if (/^[0-9a-f]{64}$/i.test(documentOrKey)) return documentOrKey;
+    }
+    const active = inst.openDocuments.find((d) => d.isActive);
+    if (active) return active.documentKey;
+    return inst.openDocuments[0]?.documentKey;
+  }
+
+  async function dispatchAndStore(params: {
+    instanceId: string;
+    tool: string;
+    documentScope: "session" | "document";
+    documentKey?: string;
+    isMutation: boolean;
+    dryRun?: boolean;
+    allowUnmanaged?: boolean;
+    expectedContext?: string;
+    timeoutMs?: number;
+    idempotencyKey?: string;
+    responseDetail?: "compact_delta" | "full";
+    payload: Record<string, unknown>;
+  }) {
+    const callId = nextCallId();
+    const argsHash = store.hashArgs({
+      tool: params.tool,
+      instanceId: params.instanceId,
+      documentKey: params.documentKey,
+      dryRun: params.dryRun,
+      payload: params.payload
+    });
+
+    if (params.idempotencyKey) {
+      const prev = store.lookupIdempotency(tenantId, params.idempotencyKey);
+      if (prev) {
+        if (prev.argsHash !== argsHash) {
+          return {
+            schema: "mcp-call-result/1",
+            status: "refused",
+            statusCode: "IDEMPOTENCY_CONFLICT",
+            callId,
+            instanceId: params.instanceId,
+            documentScope: params.documentScope,
+            documentKey: params.documentKey
+          };
+        }
+        return params.responseDetail === "compact_delta" ? prev.compactEnvelope : prev.fullEnvelope;
+      }
+    }
+
+    const { full, compact } = await relay.dispatchCall({
+      callId,
+      tenantId,
+      instanceId: params.instanceId,
+      tool: params.tool,
+      documentScope: params.documentScope,
+      documentKey: params.documentKey,
+      isMutation: params.isMutation,
+      dryRun: params.dryRun,
+      allowUnmanaged: params.allowUnmanaged,
+      expectedContext: params.expectedContext,
+      timeoutMs: params.timeoutMs,
+      payload: params.payload
+    });
+
+    store.saveCall({
+      callId,
+      tenantId,
+      tool: params.tool,
+      argsHash,
+      idempotencyKey: params.idempotencyKey,
+      fullEnvelope: full,
+      compactEnvelope: compact,
+      createdAtMs: Date.now()
+    });
+
+    const chosen = !params.isMutation || params.responseDetail === "full" ? full : compact;
+    const canonical = JSON.stringify(chosen);
+    const slice = store.sliceText(callId, canonical, 1);
+    return slice ?? chosen;
+  }
+
+  // =========================================================================
+  // HUB DOOR TOOLS (Backwards-compatible with Iris v0.1 / 765T Flow pattern)
+  // =========================================================================
 
   // 1. revit_list_instances
   server.tool(
@@ -52,14 +169,57 @@ export function createTenantMcpServer(deps: {
           instances.length === 0
             ? {
                 code: "open_revit_with_connector",
-                instruction: "Open Revit on your PC and ensure the Revit MCP Connector add-in is connected."
+                instruction: "Open Revit on your PC and ensure the Iris Revit Connector add-in is connected."
               }
             : undefined
       });
     }
   );
 
-  // 2. revit_find
+  // 2. revit_health (Native-style health check across one or all instances)
+  server.tool(
+    "revit_health",
+    "Check live health (revitYear, queueDepth, openDocuments) of a targeted or all connected Revit instances.",
+    {
+      instanceId: z.string().optional()
+    },
+    async ({ instanceId }) => {
+      const targets = instanceId
+        ? [store.getInstanceForTenant(tenantId, instanceId)].filter((x): x is RevitInstanceInfo => Boolean(x && x.channelBound))
+        : store.listInstancesForTenant(tenantId, false);
+
+      if (targets.length === 0) {
+        return asJsonText({ status: "offline", instances: [] });
+      }
+
+      const results = await Promise.all(
+        targets.map(async (inst) => {
+          const callId = nextCallId();
+          const { full } = await relay.dispatchCall({
+            callId,
+            tenantId,
+            instanceId: inst.instanceId,
+            tool: "session_get_health",
+            documentScope: "session",
+            isMutation: false,
+            timeoutMs: 10_000,
+            payload: {}
+          });
+          return {
+            instanceId: inst.instanceId,
+            revitYear: inst.revitYear,
+            machineAlias: inst.machineAlias,
+            openDocuments: inst.openDocuments,
+            health: full.status === "succeeded" ? full.result : { ok: false, error: full.error ?? full.statusCode }
+          };
+        })
+      );
+
+      return asJsonText({ status: "ok", instances: results });
+    }
+  );
+
+  // 3. revit_find
   server.tool(
     "revit_find",
     "Find the right Revit catalog tools and how-to/standard cards in English or Vietnamese.",
@@ -99,15 +259,11 @@ export function createTenantMcpServer(deps: {
         relatedTools: c.relatedTools
       }));
 
-      return asJsonText({
-        query,
-        tools: matchedTools,
-        cards
-      });
+      return asJsonText({ query, tools: matchedTools, cards });
     }
   );
 
-  // 3. revit_get
+  // 4. revit_get
   server.tool(
     "revit_get",
     "Read a full how-to card or engineering standard reference by ref returned from revit_find.",
@@ -116,14 +272,12 @@ export function createTenantMcpServer(deps: {
     },
     async ({ ref }) => {
       const doc = knowledge.get(ref);
-      if (!doc) {
-        return asJsonText({ error: "REF_NOT_FOUND", ref });
-      }
+      if (!doc) return asJsonText({ error: "REF_NOT_FOUND", ref });
       return asJsonText(doc);
     }
   );
 
-  // 4. revit_tools
+  // 5. revit_tools
   server.tool(
     "revit_tools",
     "Catalog door: call with {} for groups, {group} for members, or {tool}/{tools} for exact advertised input schemas.",
@@ -172,7 +326,7 @@ export function createTenantMcpServer(deps: {
     }
   );
 
-  // 5. revit_call
+  // 6. revit_call
   server.tool(
     "revit_call",
     "Execute one catalog tool on a connected Revit instance by exact name. Read its schema via revit_tools first.",
@@ -182,7 +336,7 @@ export function createTenantMcpServer(deps: {
     },
     async ({ tool, arguments: args }) => {
       const def = CATALOG_TOOLS.find((t) => t.name === tool);
-      const callId = `call_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const callId = nextCallId();
 
       if (!def) {
         const refused: McpCallResultEnvelope = {
@@ -201,103 +355,51 @@ export function createTenantMcpServer(deps: {
         return asJsonText(refused);
       }
 
-      const instanceId = typeof args.instanceId === "string" ? args.instanceId : "";
-      const documentKey = typeof args.documentKey === "string" ? args.documentKey : undefined;
-      const idempotencyKey = typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined;
-      const dryRun = typeof args.dryRun === "boolean" ? args.dryRun : false;
-      const expectedContext = typeof args.expectedContext === "string" ? args.expectedContext : undefined;
-      const responseDetail = args.response_detail === "full" ? "full" : "compact_delta";
-      const payload = (args.payload && typeof args.payload === "object" ? args.payload : {}) as Record<string, unknown>;
-
-      if (!instanceId) {
+      const rawInstanceId = typeof args.instanceId === "string" ? args.instanceId : undefined;
+      const resolved = resolveTargetInstance(rawInstanceId);
+      if (!resolved.instance) {
         return asJsonText({
           schema: "mcp-call-result/1",
           status: "refused",
-          statusCode: "INSTANCE_ID_REQUIRED",
+          statusCode: "INSTANCE_OFFLINE",
           callId,
-          instanceId: "",
-          documentScope: def.documentScope
+          instanceId: rawInstanceId ?? "",
+          documentScope: def.documentScope,
+          error: { code: "INSTANCE_OFFLINE", message: resolved.error ?? "No online instance", errorClass: "transient" }
         });
       }
 
+      const rawDoc = typeof args.documentKey === "string" ? args.documentKey : undefined;
+      const documentKey = def.documentScope === "document" ? resolveDocumentKey(resolved.instance, rawDoc) : undefined;
       if (def.documentScope === "document" && !documentKey) {
         return asJsonText({
           schema: "mcp-call-result/1",
           status: "refused",
           statusCode: "DOCUMENT_KEY_REQUIRED",
           callId,
-          instanceId,
+          instanceId: resolved.instance.instanceId,
           documentScope: def.documentScope
         });
       }
 
-      // Check tenant ownership of instance
-      const inst = store.getInstanceForTenant(tenantId, instanceId);
-      if (!inst || !inst.channelBound) {
-        return asJsonText({
-          schema: "mcp-call-result/1",
-          status: "refused",
-          statusCode: "INSTANCE_OFFLINE",
-          callId,
-          instanceId,
-          documentScope: def.documentScope,
-          documentKey
-        });
-      }
-
-      // Idempotency check
-      const argsHash = store.hashArgs({ tool, instanceId, documentKey, dryRun, payload });
-      if (idempotencyKey) {
-        const prev = store.lookupIdempotency(tenantId, idempotencyKey);
-        if (prev) {
-          if (prev.argsHash !== argsHash) {
-            return asJsonText({
-              schema: "mcp-call-result/1",
-              status: "refused",
-              statusCode: "IDEMPOTENCY_CONFLICT",
-              callId,
-              instanceId,
-              documentScope: def.documentScope,
-              documentKey
-            });
-          }
-          const env = responseDetail === "full" ? prev.fullEnvelope : prev.compactEnvelope;
-          return asJsonText(env);
-        }
-      }
-
-      const { full, compact } = await relay.dispatchCall({
-        callId,
-        tenantId,
-        instanceId,
+      const out = await dispatchAndStore({
+        instanceId: resolved.instance.instanceId,
         tool,
         documentScope: def.documentScope,
         documentKey,
         isMutation: def.permissionLevel !== "read",
-        dryRun,
-        expectedContext,
-        payload
+        dryRun: typeof args.dryRun === "boolean" ? args.dryRun : false,
+        allowUnmanaged: typeof args.allowUnmanaged === "boolean" ? args.allowUnmanaged : true,
+        expectedContext: typeof args.expectedContext === "string" ? args.expectedContext : undefined,
+        idempotencyKey: typeof args.idempotencyKey === "string" ? args.idempotencyKey : undefined,
+        responseDetail: args.response_detail === "full" ? "full" : "compact_delta",
+        payload: (args.payload && typeof args.payload === "object" ? args.payload : {}) as Record<string, unknown>
       });
-
-      store.saveCall({
-        callId,
-        tenantId,
-        tool,
-        argsHash,
-        idempotencyKey,
-        fullEnvelope: full,
-        compactEnvelope: compact,
-        createdAtMs: Date.now()
-      });
-
-      const chosen = def.permissionLevel === "read" || responseDetail === "full" ? full : compact;
-      const canonical = JSON.stringify(chosen);
-      const slice = store.sliceText(callId, canonical, 1);
-      return asJsonText(slice ?? chosen);
+      return asJsonText(out);
     }
   );
 
-  // 6. revit_read_result
+  // 7. revit_read_result
   server.tool(
     "revit_read_result",
     "Follow an in_progress call, read a parted answer slice, or fetch full unprojected result without re-executing.",
@@ -326,6 +428,403 @@ export function createTenantMcpServer(deps: {
 
       const slice = store.sliceText(callId, canonical, 1);
       return asJsonText(slice ?? env);
+    }
+  );
+
+  // =========================================================================
+  // CREVIT-STYLE NATIVE TOOLS (Full Revit API, Recipes, Batch, PDF, Undo, Cancel)
+  // =========================================================================
+
+  // 8. revit_csharp_run
+  server.tool(
+    "revit_csharp_run",
+    "Compile and execute inline C# directly inside Revit (full Revit API). Globals: Doc, UiApp, UiDoc, Elements<T>(), Arg<T>(name), Spec, Print(msg), Transact(name, action). One undo checkpoint; dry_run rolls back; unmanaged Revit refuses mutations unless allow_unmanaged=true.",
+    {
+      code: z.string().min(1),
+      instance: z.string().optional(),
+      document: z.string().optional(),
+      args: z.record(z.unknown()).optional(),
+      spec: z.record(z.unknown()).optional(),
+      transaction_mode: z.enum(["auto", "manual", "read_only", "none"]).optional().default("auto"),
+      transaction_name: z.string().optional(),
+      dry_run: z.boolean().optional().default(false),
+      allow_unmanaged: z.boolean().optional().default(false),
+      allow_no_document: z.boolean().optional().default(false),
+      dialog_policy: z.enum(["dismiss", "strict", "off"]).optional().default("dismiss"),
+      failure_policy: z.enum(["rollback", "resolve", "off"]).optional().default("resolve"),
+      timeout_ms: z.number().int().min(1000).max(300_000).optional()
+    },
+    async (input) => {
+      const resolved = resolveTargetInstance(input.instance);
+      if (!resolved.instance) {
+        return asJsonText({ status: "refused", statusCode: "INSTANCE_OFFLINE", message: resolved.error });
+      }
+
+      const isMutation = input.transaction_mode !== "read_only" && !input.dry_run;
+      if (isMutation && !input.allow_unmanaged) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "UNMANAGED_MUTATION_REFUSED",
+          message: "User-opened Revit sessions refuse mutating C# runs unless allow_unmanaged=true (or use transaction_mode='read_only' / dry_run=true)."
+        });
+      }
+
+      const documentKey = input.allow_no_document ? undefined : resolveDocumentKey(resolved.instance, input.document);
+      if (!input.allow_no_document && !documentKey) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "DOCUMENT_KEY_REQUIRED",
+          message: "No open Revit document found. Open a document or set allow_no_document=true."
+        });
+      }
+
+      const out = await dispatchAndStore({
+        instanceId: resolved.instance.instanceId,
+        tool: "csharp_run",
+        documentScope: input.allow_no_document ? "session" : "document",
+        documentKey,
+        isMutation,
+        dryRun: input.dry_run,
+        allowUnmanaged: input.allow_unmanaged,
+        timeoutMs: input.timeout_ms,
+        responseDetail: "full",
+        payload: {
+          code: input.code,
+          args: input.args ?? {},
+          spec: input.spec,
+          transactionMode: input.transaction_mode,
+          transactionName: input.transaction_name,
+          dialogPolicy: input.dialog_policy,
+          failurePolicy: input.failure_policy,
+          allowNoDocument: input.allow_no_document
+        }
+      });
+      return asJsonText(out);
+    }
+  );
+
+  // 9. revit_batch
+  server.tool(
+    "revit_batch",
+    "Run ordered steps (tool_call | csharp_run | export_pdf) on one Revit instance, stopping at first failure unless continue_on_error=true.",
+    {
+      instance: z.string().optional(),
+      document: z.string().optional(),
+      allow_unmanaged: z.boolean().optional().default(false),
+      continue_on_error: z.boolean().optional().default(false),
+      steps: z
+        .array(
+          z.object({
+            ref: z.string().optional(),
+            op: z.enum(["tool_call", "csharp_run", "export_pdf"]),
+            payload: z.record(z.unknown())
+          })
+        )
+        .min(1)
+        .max(30)
+    },
+    async (input) => {
+      const resolved = resolveTargetInstance(input.instance);
+      if (!resolved.instance) {
+        return asJsonText({ status: "refused", statusCode: "INSTANCE_OFFLINE", message: resolved.error });
+      }
+      const documentKey = resolveDocumentKey(resolved.instance, input.document);
+
+      const stepResults: Array<Record<string, unknown>> = [];
+      let allSucceeded = true;
+
+      for (let i = 0; i < input.steps.length; i++) {
+        const step = input.steps[i];
+        const stepRef = step.ref ?? `step_${i + 1}`;
+        let toolName = step.op === "csharp_run" ? "csharp_run" : step.op === "export_pdf" ? "export_pdf" : String(step.payload.tool ?? "");
+        const stepPayload =
+          step.op === "tool_call"
+            ? ((step.payload.arguments ?? step.payload.payload ?? {}) as Record<string, unknown>)
+            : step.payload;
+
+        if (!toolName) {
+          allSucceeded = false;
+          stepResults.push({ index: i, ref: stepRef, status: "failed", statusCode: "INVALID_STEP" });
+          if (!input.continue_on_error) break;
+          continue;
+        }
+
+        const isReadOnlyCSharp = toolName === "csharp_run" && stepPayload.transactionMode === "read_only";
+        const isDryRun = Boolean(stepPayload.dryRun ?? stepPayload.dry_run);
+        const isMutation = !isReadOnlyCSharp && !isDryRun && toolName !== "session_get_health" && toolName !== "level_list" && toolName !== "grid_list" && toolName !== "element_inspect";
+
+        if (isMutation && !input.allow_unmanaged) {
+          allSucceeded = false;
+          stepResults.push({ index: i, ref: stepRef, tool: toolName, status: "refused", statusCode: "UNMANAGED_MUTATION_REFUSED" });
+          if (!input.continue_on_error) break;
+          continue;
+        }
+
+        const res = (await dispatchAndStore({
+          instanceId: resolved.instance.instanceId,
+          tool: toolName,
+          documentScope: toolName === "session_get_health" || toolName === "document_list_open" ? "session" : "document",
+          documentKey,
+          isMutation,
+          dryRun: isDryRun,
+          allowUnmanaged: input.allow_unmanaged,
+          responseDetail: "full",
+          payload: stepPayload
+        })) as Record<string, unknown>;
+
+        const ok = res.status === "succeeded";
+        if (!ok) allSucceeded = false;
+        stepResults.push({ index: i, ref: stepRef, tool: toolName, status: res.status, statusCode: res.statusCode, result: res.result, error: res.error });
+        if (!ok && !input.continue_on_error) break;
+      }
+
+      return asJsonText({
+        status: allSucceeded ? "succeeded" : "failed",
+        instanceId: resolved.instance.instanceId,
+        documentKey,
+        completedSteps: stepResults.length,
+        totalSteps: input.steps.length,
+        steps: stepResults
+      });
+    }
+  );
+
+  // 10. revit_export_pdf
+  server.tool(
+    "revit_export_pdf",
+    "Vector PDF export of Revit sheets (Revit native PDFExportOptions API) to an absolute folder on the Revit PC.",
+    {
+      output_folder: z.string().min(1),
+      instance: z.string().optional(),
+      document: z.string().optional(),
+      all_sheets: z.boolean().optional().default(false),
+      sheet_numbers: z.array(z.string()).optional(),
+      sheet_ids: z.array(z.number().int()).optional(),
+      combine: z.boolean().optional().default(false),
+      file_name: z.string().optional(),
+      color: z.enum(["color", "gray", "black_line"]).optional().default("color"),
+      raster: z.boolean().optional().default(false),
+      timeout_ms: z.number().int().min(1000).max(300_000).optional()
+    },
+    async (input) => {
+      const resolved = resolveTargetInstance(input.instance);
+      if (!resolved.instance) {
+        return asJsonText({ status: "refused", statusCode: "INSTANCE_OFFLINE", message: resolved.error });
+      }
+      const documentKey = resolveDocumentKey(resolved.instance, input.document);
+      if (!documentKey) {
+        return asJsonText({ status: "refused", statusCode: "DOCUMENT_KEY_REQUIRED" });
+      }
+
+      const out = await dispatchAndStore({
+        instanceId: resolved.instance.instanceId,
+        tool: "export_pdf",
+        documentScope: "document",
+        documentKey,
+        isMutation: false,
+        timeoutMs: input.timeout_ms ?? 180_000,
+        responseDetail: "full",
+        payload: {
+          outputFolder: input.output_folder,
+          allSheets: input.all_sheets,
+          sheetNumbers: input.sheet_numbers ?? [],
+          sheetIds: input.sheet_ids ?? [],
+          combine: input.combine,
+          fileName: input.file_name ?? "",
+          color: input.color,
+          raster: input.raster
+        }
+      });
+      return asJsonText(out);
+    }
+  );
+
+  // 11. revit_undo
+  server.tool(
+    "revit_undo",
+    "Post one Revit Undo command on the connected Revit instance (requires allow_unmanaged=true).",
+    {
+      instance: z.string().optional(),
+      allow_unmanaged: z.boolean().optional().default(false)
+    },
+    async (input) => {
+      if (!input.allow_unmanaged) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "UNMANAGED_MUTATION_REFUSED",
+          message: "Pass allow_unmanaged=true to post Undo on a user-opened Revit session."
+        });
+      }
+      const resolved = resolveTargetInstance(input.instance);
+      if (!resolved.instance) {
+        return asJsonText({ status: "refused", statusCode: "INSTANCE_OFFLINE", message: resolved.error });
+      }
+
+      const out = await dispatchAndStore({
+        instanceId: resolved.instance.instanceId,
+        tool: "undo",
+        documentScope: "session",
+        isMutation: true,
+        allowUnmanaged: true,
+        responseDetail: "full",
+        payload: {}
+      });
+      return asJsonText(out);
+    }
+  );
+
+  // 12. revit_cancel
+  server.tool(
+    "revit_cancel",
+    "Cancel a queued or running request on a connected Revit instance by callId.",
+    {
+      request_id: z.string().min(1),
+      instance: z.string().optional()
+    },
+    async (input) => {
+      const resolved = resolveTargetInstance(input.instance);
+      if (!resolved.instance) {
+        return asJsonText({ status: "refused", statusCode: "INSTANCE_OFFLINE", message: resolved.error });
+      }
+      const sent = relay.sendCancel(resolved.instance.instanceId, input.request_id);
+      return asJsonText({
+        status: sent ? "sent" : "failed",
+        instanceId: resolved.instance.instanceId,
+        request_id: input.request_id
+      });
+    }
+  );
+
+  // 13. revit_recipe_find
+  server.tool(
+    "revit_recipe_find",
+    "Search curated Iris C# recipes (proven C# scripts with units contract and optional read-only verify.cs).",
+    {
+      query: z.string().optional(),
+      effects: z.enum(["read_only", "edit_document", "export_only"]).optional(),
+      limit: z.number().int().min(1).max(20).optional().default(10)
+    },
+    async ({ query, effects, limit }) => {
+      const items = recipes.search(query, effects, limit);
+      return asJsonText({ recipes: items });
+    }
+  );
+
+  // 14. revit_recipe_run
+  server.tool(
+    "revit_recipe_run",
+    "Run a curated Iris recipe: validates manifest (version, minRevitYear, spec.units), executes recipe.cs, then runs verify.cs (read_only) if present.",
+    {
+      id: z.string().min(1),
+      version: z.string().optional(),
+      instance: z.string().optional(),
+      document: z.string().optional(),
+      spec: z.record(z.unknown()).optional(),
+      dry_run: z.boolean().optional().default(false),
+      allow_unmanaged: z.boolean().optional().default(false),
+      failure_policy: z.enum(["rollback", "resolve", "off"]).optional().default("resolve"),
+      timeout_ms: z.number().int().min(1000).max(300_000).optional()
+    },
+    async (input) => {
+      const loaded = recipes.get(input.id);
+      if (!loaded) {
+        return asJsonText({ status: "refused", statusCode: "RECIPE_NOT_FOUND", id: input.id });
+      }
+      const { manifest, recipeCode, verifyCode } = loaded;
+      if (input.version && input.version !== manifest.version) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "RECIPE_VERSION_MISMATCH",
+          expected: input.version,
+          actual: manifest.version
+        });
+      }
+      if (input.spec?.units && input.spec.units !== manifest.units) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "UNITS_MISMATCH",
+          expectedUnits: manifest.units,
+          providedUnits: input.spec.units
+        });
+      }
+
+      const resolved = resolveTargetInstance(input.instance);
+      if (!resolved.instance) {
+        return asJsonText({ status: "refused", statusCode: "INSTANCE_OFFLINE", message: resolved.error });
+      }
+      if (manifest.minRevitYear && (resolved.instance.revitYear ?? 0) < manifest.minRevitYear) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "REVIT_YEAR_TOO_OLD",
+          minRevitYear: manifest.minRevitYear,
+          actualYear: resolved.instance.revitYear
+        });
+      }
+
+      const isMutation = manifest.effects === "edit_document" && !input.dry_run;
+      if (isMutation && !input.allow_unmanaged) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "UNMANAGED_MUTATION_REFUSED",
+          message: "Pass allow_unmanaged=true to execute an edit_document recipe on a user-opened Revit session."
+        });
+      }
+
+      const documentKey = resolveDocumentKey(resolved.instance, input.document);
+      if (!documentKey) {
+        return asJsonText({ status: "refused", statusCode: "DOCUMENT_KEY_REQUIRED" });
+      }
+
+      const runRes = (await dispatchAndStore({
+        instanceId: resolved.instance.instanceId,
+        tool: "csharp_run",
+        documentScope: "document",
+        documentKey,
+        isMutation,
+        dryRun: input.dry_run,
+        allowUnmanaged: input.allow_unmanaged,
+        timeoutMs: input.timeout_ms,
+        responseDetail: "full",
+        payload: {
+          code: recipeCode,
+          spec: input.spec ?? { units: manifest.units },
+          args: {},
+          transactionMode: manifest.transactionMode ?? (manifest.effects === "read_only" ? "read_only" : "auto"),
+          transactionName: `Iris Recipe: ${manifest.id}`,
+          dialogPolicy: "dismiss",
+          failurePolicy: input.failure_policy
+        }
+      })) as Record<string, unknown>;
+
+      let verifyRes: Record<string, unknown> | undefined;
+      if (verifyCode && runRes.status === "succeeded") {
+        verifyRes = (await dispatchAndStore({
+          instanceId: resolved.instance.instanceId,
+          tool: "csharp_run",
+          documentScope: "document",
+          documentKey,
+          isMutation: false,
+          dryRun: false,
+          allowUnmanaged: true,
+          timeoutMs: input.timeout_ms,
+          responseDetail: "full",
+          payload: {
+            code: verifyCode,
+            spec: input.spec ?? { units: manifest.units },
+            args: { recipeResult: runRes.result ?? null },
+            transactionMode: "read_only",
+            dialogPolicy: "dismiss",
+            failurePolicy: "off"
+          }
+        })) as Record<string, unknown>;
+      }
+
+      return asJsonText({
+        recipe: { id: manifest.id, version: manifest.version, effects: manifest.effects, units: manifest.units },
+        status: runRes.status === "succeeded" && (!verifyRes || verifyRes.status === "succeeded") ? "succeeded" : "failed",
+        run: runRes,
+        verify: verifyRes
+      });
     }
   );
 

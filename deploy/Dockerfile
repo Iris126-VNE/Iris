@@ -23,9 +23,11 @@ COPY --from=builder /app/packages/protocol/dist ./packages/protocol/dist
 COPY --from=builder /app/apps/hub-server/package.json ./apps/hub-server/
 COPY --from=builder /app/apps/hub-server/dist ./apps/hub-server/dist
 COPY knowledge ./knowledge
+COPY recipes ./recipes
 
 ENV PORT=8765
 ENV KNOWLEDGE_DIR=/app/knowledge
+ENV RECIPES_DIR=/app/recipes
 EXPOSE 8765
 
 CMD ["node", "apps/hub-server/dist/index.js"]
