@@ -828,5 +828,117 @@ export function createTenantMcpServer(deps: {
     }
   );
 
+  // 15. revit_csharp_file
+  server.tool(
+    "revit_csharp_file",
+    "Same as revit_csharp_run, but compiles and executes a saved .cs script file on the Revit PC (with optional spec or spec_path).",
+    {
+      file: z.string().min(1),
+      instance: z.string().optional(),
+      document: z.string().optional(),
+      args: z.record(z.unknown()).optional(),
+      spec: z.record(z.unknown()).optional(),
+      spec_path: z.string().optional(),
+      transaction_mode: z.enum(["auto", "manual", "read_only", "none"]).optional().default("auto"),
+      transaction_name: z.string().optional(),
+      dry_run: z.boolean().optional().default(false),
+      allow_unmanaged: z.boolean().optional().default(false),
+      allow_no_document: z.boolean().optional().default(false),
+      dialog_policy: z.enum(["dismiss", "strict", "off"]).optional().default("dismiss"),
+      failure_policy: z.enum(["rollback", "resolve", "off"]).optional().default("resolve"),
+      timeout_ms: z.number().int().min(1000).max(300_000).optional()
+    },
+    async (input) => {
+      const resolved = resolveTargetInstance(input.instance);
+      if (!resolved.instance) {
+        return asJsonText({ status: "refused", statusCode: "INSTANCE_OFFLINE", message: resolved.error });
+      }
+
+      const isMutation = input.transaction_mode !== "read_only" && !input.dry_run;
+      if (isMutation && !input.allow_unmanaged) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "UNMANAGED_MUTATION_REFUSED",
+          message: "User-opened Revit sessions refuse mutating C# runs unless allow_unmanaged=true."
+        });
+      }
+
+      const documentKey = input.allow_no_document ? undefined : resolveDocumentKey(resolved.instance, input.document);
+      if (!input.allow_no_document && !documentKey) {
+        return asJsonText({
+          status: "refused",
+          statusCode: "DOCUMENT_KEY_REQUIRED",
+          message: "No open Revit document found. Open a document or set allow_no_document=true."
+        });
+      }
+
+      const out = await dispatchAndStore({
+        instanceId: resolved.instance.instanceId,
+        tool: "csharp_file",
+        documentScope: input.allow_no_document ? "session" : "document",
+        documentKey,
+        isMutation,
+        dryRun: input.dry_run,
+        allowUnmanaged: input.allow_unmanaged,
+        timeoutMs: input.timeout_ms,
+        responseDetail: "full",
+        payload: {
+          file: input.file,
+          args: input.args ?? {},
+          spec: input.spec,
+          specPath: input.spec_path,
+          transactionMode: input.transaction_mode,
+          transactionName: input.transaction_name,
+          dialogPolicy: input.dialog_policy,
+          failurePolicy: input.failure_policy,
+          allowNoDocument: input.allow_no_document
+        }
+      });
+      return asJsonText(out);
+    }
+  );
+
+  // 16. revit_launch
+  server.tool(
+    "revit_launch",
+    "Launch a managed Revit instance on the Windows PC via connected Iris Control Center agent (optional .rvt model path).",
+    {
+      year: z.number().int().min(2022).max(2027),
+      model: z.string().optional(),
+      machine: z.string().optional()
+    },
+    async ({ year, model, machine }) => {
+      const callId = nextCallId();
+      const res = await relay.dispatchAgentCommand(
+        tenantId,
+        { type: "launch_revit", callId, year, model },
+        machine,
+        30_000
+      );
+      return asJsonText(res);
+    }
+  );
+
+  // 17. revit_stop
+  server.tool(
+    "revit_stop",
+    "Stop a managed Revit instance started by revit_launch via Iris Control Center (never kills user-opened Revit).",
+    {
+      pid: z.number().int().positive(),
+      force: z.boolean().optional().default(false),
+      machine: z.string().optional()
+    },
+    async ({ pid, force, machine }) => {
+      const callId = nextCallId();
+      const res = await relay.dispatchAgentCommand(
+        tenantId,
+        { type: "stop_revit", callId, pid, force },
+        machine,
+        20_000
+      );
+      return asJsonText(res);
+    }
+  );
+
   return server;
 }

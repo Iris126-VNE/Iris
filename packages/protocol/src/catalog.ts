@@ -150,6 +150,31 @@ export const CATALOG_TOOLS: CatalogToolDef[] = [
     }
   },
   {
+    name: "csharp_file",
+    group: "scripting",
+    description: "Compile and run a saved .cs script file directly inside Revit (full Revit API) with optional spec/specPath.",
+    permissionLevel: "mutate",
+    documentScope: "document",
+    supportsDryRun: true,
+    keywords: ["csharp", "file", "cs", "script", "crevit"],
+    payloadSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["file"],
+      properties: {
+        file: { type: "string", minLength: 1 },
+        args: { type: "object" },
+        spec: { type: "object" },
+        specPath: { type: "string" },
+        transactionMode: { type: "string", enum: ["auto", "manual", "read_only", "none"], default: "auto" },
+        transactionName: { type: "string" },
+        dialogPolicy: { type: "string", enum: ["dismiss", "strict", "off"], default: "dismiss" },
+        failurePolicy: { type: "string", enum: ["rollback", "resolve", "off"], default: "resolve" },
+        allowNoDocument: { type: "boolean", default: false }
+      }
+    }
+  },
+  {
     name: "export_pdf",
     group: "exchange",
     description: "Export Revit sheets to Vector PDF using Revit native PDFExportOptions API.",

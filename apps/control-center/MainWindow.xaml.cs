@@ -9,16 +9,19 @@ public partial class MainWindow : Window
 {
     private readonly ControlCenterService _service = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(15) };
+    private readonly HubAgentClient _agentClient;
     private List<RevitInstallItem> _revitItems = new();
 
     public MainWindow()
     {
         InitializeComponent();
+        _agentClient = new HubAgentClient(msg => Dispatcher.Invoke(() => AppendLog(msg)));
         LoadInitialState();
 
         _timer.Tick += async (_, _) => await RefreshLiveStatusAsync();
         _timer.Start();
         Loaded += async (_, _) => await RefreshLiveStatusAsync();
+        Closed += (_, _) => _agentClient.Dispose();
     }
 
     private void LoadInitialState()
@@ -29,7 +32,14 @@ public partial class MainWindow : Window
         MachineAliasBox.Text = settings.MachineAlias;
 
         RefreshRevitList();
+        StartAgent(settings);
         AppendLog("Iris Control Center sẵn sàng.");
+    }
+
+    private void StartAgent(AppSettings settings)
+    {
+        var years = _revitItems.Where(x => x.IsRevitInstalled).Select(x => x.Year).ToArray();
+        _agentClient.Restart(settings, years);
     }
 
     private AppSettings ReadFormSettings() => new()
@@ -76,6 +86,7 @@ public partial class MainWindow : Window
     {
         var settings = ReadFormSettings();
         _service.SaveSettings(settings);
+        StartAgent(settings);
         AppendLog("Đã lưu cấu hình và đồng bộ xuống các Revit Connector đã cài.");
         _ = RefreshLiveStatusAsync();
     }

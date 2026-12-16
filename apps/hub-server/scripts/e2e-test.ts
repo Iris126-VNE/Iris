@@ -40,7 +40,25 @@ async function main() {
   const listRes = await rpc("tools/list");
   const names = listRes.result.tools.map((t: any) => t.name);
   console.log("   Exposed tools:", names);
-  for (const reqTool of ["revit_health", "revit_csharp_run", "revit_batch", "revit_export_pdf", "revit_undo", "revit_cancel", "revit_recipe_find", "revit_recipe_run"]) {
+  for (const reqTool of [
+    "revit_list_instances",
+    "revit_health",
+    "revit_find",
+    "revit_get",
+    "revit_tools",
+    "revit_call",
+    "revit_read_result",
+    "revit_csharp_run",
+    "revit_csharp_file",
+    "revit_batch",
+    "revit_export_pdf",
+    "revit_undo",
+    "revit_cancel",
+    "revit_recipe_find",
+    "revit_recipe_run",
+    "revit_launch",
+    "revit_stop"
+  ]) {
     if (!names.includes(reqTool)) throw new Error(`Missing expected tool: ${reqTool}`);
   }
 

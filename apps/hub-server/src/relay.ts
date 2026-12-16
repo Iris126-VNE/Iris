@@ -4,7 +4,9 @@ import { WebSocketServer, WebSocket } from "ws";
 import {
   computeCatalogVersion,
   projectCompactDelta,
+  type AgentToHubMessage,
   type ConnectorToHubMessage,
+  type HubToAgentMessage,
   type HubToConnectorMessage,
   type McpCallResultEnvelope
 } from "@revit-mcp/protocol";
@@ -17,11 +19,27 @@ interface PendingDispatch {
   onLateResult: (msg: Extract<ConnectorToHubMessage, { type: "call_result" }>) => void;
 }
 
+interface AgentSession {
+  agentId: string;
+  tenantId: string;
+  machineAlias: string;
+  availableRevitYears: number[];
+  managedPids: number[];
+  ws: WebSocket;
+}
+
+interface PendingAgentDispatch {
+  resolve: (msg: Extract<AgentToHubMessage, { type: "agent_result" }>) => void;
+  timer: NodeJS.Timeout;
+}
+
 export class ConnectorRelay {
   private readonly wss: WebSocketServer;
   private readonly sockets = new Map<string, WebSocket>(); // instanceId -> ws
   private readonly pending = new Map<string, PendingDispatch>(); // callId -> handler
   private readonly lateHandlers = new Map<string, (msg: Extract<ConnectorToHubMessage, { type: "call_result" }>) => void>();
+  private readonly agents = new Map<string, AgentSession>(); // agentId -> agent
+  private readonly pendingAgent = new Map<string, PendingAgentDispatch>(); // callId -> handler
   public readonly liveCatalogVersion = computeCatalogVersion();
 
   constructor(
@@ -33,7 +51,7 @@ export class ConnectorRelay {
 
     server.on("upgrade", (req, socket, head) => {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-      if (url.pathname !== "/ws/connector") {
+      if (url.pathname !== "/ws/connector" && url.pathname !== "/ws/agent") {
         socket.destroy();
         return;
       }
@@ -46,7 +64,11 @@ export class ConnectorRelay {
       }
 
       this.wss.handleUpgrade(req, socket, head, (ws) => {
-        this.handleConnection(ws, tenantId);
+        if (url.pathname === "/ws/agent") {
+          this.handleAgentConnection(ws, tenantId);
+        } else {
+          this.handleConnection(ws, tenantId);
+        }
       });
     });
   }
@@ -59,6 +81,106 @@ export class ConnectorRelay {
     }
     if (!token) return undefined;
     return this.config.apiKeys.get(token);
+  }
+
+  private handleAgentConnection(ws: WebSocket, tenantId: string): void {
+    let boundAgentId: string | undefined;
+
+    ws.on("message", (raw) => {
+      let msg: AgentToHubMessage;
+      try {
+        msg = JSON.parse(raw.toString("utf8")) as AgentToHubMessage;
+      } catch {
+        return;
+      }
+
+      if (msg.type === "agent_hello") {
+        boundAgentId = msg.agentId;
+        this.agents.set(msg.agentId, {
+          agentId: msg.agentId,
+          tenantId,
+          machineAlias: msg.machineAlias,
+          availableRevitYears: msg.availableRevitYears,
+          managedPids: msg.managedPids,
+          ws
+        });
+        const ack: HubToAgentMessage = {
+          type: "agent_hello_ack",
+          heartbeatIntervalMs: Math.floor(this.config.heartbeatTimeoutMs / 3)
+        };
+        ws.send(JSON.stringify(ack));
+        console.log(`[relay] Control Center Agent online: ${msg.agentId} (${msg.machineAlias}, tenant=${tenantId})`);
+        return;
+      }
+
+      if (msg.type === "agent_heartbeat" && boundAgentId) {
+        const existing = this.agents.get(boundAgentId);
+        if (existing) {
+          existing.managedPids = msg.managedPids;
+        }
+        return;
+      }
+
+      if (msg.type === "agent_result") {
+        const p = this.pendingAgent.get(msg.callId);
+        if (p) {
+          clearTimeout(p.timer);
+          this.pendingAgent.delete(msg.callId);
+          p.resolve(msg);
+        }
+      }
+    });
+
+    ws.on("close", () => {
+      if (boundAgentId && this.agents.get(boundAgentId)?.ws === ws) {
+        this.agents.delete(boundAgentId);
+        console.log(`[relay] Control Center Agent offline: ${boundAgentId}`);
+      }
+    });
+  }
+
+  async dispatchAgentCommand(
+    tenantId: string,
+    msg: Extract<HubToAgentMessage, { type: "launch_revit" | "stop_revit" }>,
+    machineAlias?: string,
+    timeoutMs = 30_000
+  ): Promise<Extract<AgentToHubMessage, { type: "agent_result" }>> {
+    const candidates = Array.from(this.agents.values()).filter(
+      (a) => a.tenantId === tenantId && a.ws.readyState === WebSocket.OPEN
+    );
+
+    const target = machineAlias
+      ? candidates.find((a) => a.machineAlias.toLowerCase() === machineAlias.toLowerCase() || a.agentId === machineAlias)
+      : candidates[0];
+
+    if (!target) {
+      return {
+        type: "agent_result",
+        callId: msg.callId,
+        status: "failed",
+        statusCode: "AGENT_OFFLINE",
+        error: {
+          code: "AGENT_OFFLINE",
+          message: "No Iris Control Center agent is connected for this account. Open IrisControlCenter.exe on your Windows PC."
+        }
+      };
+    }
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingAgent.delete(msg.callId);
+        resolve({
+          type: "agent_result",
+          callId: msg.callId,
+          status: "failed",
+          statusCode: "AGENT_TIMEOUT",
+          error: { code: "AGENT_TIMEOUT", message: "Iris Control Center did not respond in time." }
+        });
+      }, timeoutMs);
+
+      this.pendingAgent.set(msg.callId, { timer, resolve });
+      target.ws.send(JSON.stringify(msg));
+    });
   }
 
   private handleConnection(ws: WebSocket, tenantId: string): void {
@@ -197,7 +319,7 @@ export class ConnectorRelay {
       };
 
       const compact: McpCallResultEnvelope =
-        params.isMutation && res.status === "succeeded" && params.tool !== "csharp_run"
+        params.isMutation && res.status === "succeeded" && params.tool !== "csharp_run" && params.tool !== "csharp_file"
           ? {
               ...full,
               result: projectCompactDelta(res.changes, res.checkpointName, res.warningsCount ?? 0)

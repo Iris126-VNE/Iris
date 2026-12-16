@@ -156,3 +156,45 @@ export type HubToConnectorMessage =
       type: "ping";
       timestampUtc: string;
     };
+
+/** Messages sent between Hub Server and Iris Control Center Agent (/ws/agent) */
+export type AgentToHubMessage =
+  | {
+      type: "agent_hello";
+      agentId: string;
+      machineAlias: string;
+      availableRevitYears: number[];
+      managedPids: number[];
+    }
+  | {
+      type: "agent_heartbeat";
+      agentId: string;
+      managedPids: number[];
+      timestampUtc: string;
+    }
+  | {
+      type: "agent_result";
+      callId: string;
+      status: "succeeded" | "failed";
+      statusCode: string;
+      result?: unknown;
+      error?: { code: string; message: string };
+    };
+
+export type HubToAgentMessage =
+  | {
+      type: "agent_hello_ack";
+      heartbeatIntervalMs: number;
+    }
+  | {
+      type: "launch_revit";
+      callId: string;
+      year: number;
+      model?: string;
+    }
+  | {
+      type: "stop_revit";
+      callId: string;
+      pid: number;
+      force?: boolean;
+    };

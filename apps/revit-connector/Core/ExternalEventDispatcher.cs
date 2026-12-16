@@ -51,6 +51,7 @@ public sealed class ExternalEventDispatcher : IExternalEventHandler, IDisposable
         "parameter_batch_set_safe",
         "family_place_point_safe",
         "csharp_run",
+        "csharp_file",
         "export_pdf",
         "undo"
     };
@@ -181,11 +182,12 @@ public sealed class ExternalEventDispatcher : IExternalEventHandler, IDisposable
                 return Ok(cmd.CallId, new { posted = true, note = "Undo posted asynchronously; verify with readback." });
             }
 
-            if (cmd.Tool == "csharp_run")
+            if (cmd.Tool == "csharp_run" || cmd.Tool == "csharp_file")
             {
                 using var payloadDoc = JsonDocument.Parse(cmd.PayloadJson);
-                var allowNoDoc = payloadDoc.RootElement.TryGetProperty("allowNoDocument", out var andProp) && andProp.GetBoolean();
-                var dialogPolicy = payloadDoc.RootElement.TryGetProperty("dialogPolicy", out var dp) ? (dp.GetString() ?? "dismiss") : "dismiss";
+                var root = payloadDoc.RootElement;
+                var allowNoDoc = root.TryGetProperty("allowNoDocument", out var andProp) && andProp.GetBoolean();
+                var dialogPolicy = root.TryGetProperty("dialogPolicy", out var dp) ? (dp.GetString() ?? "dismiss") : "dismiss";
                 _suppressDialogs = dialogPolicy != "off";
 
                 Document? targetDoc = null;
@@ -198,7 +200,49 @@ public sealed class ExternalEventDispatcher : IExternalEventHandler, IDisposable
                     }
                 }
 
-                return CSharpRunner.Execute(uiApp, targetDoc, cmd.CallId, payloadDoc.RootElement, cmd.DryRun, () => _blockedDialogId, ct);
+                if (cmd.Tool == "csharp_file")
+                {
+                    var filePath = root.TryGetProperty("file", out var fp) ? (fp.GetString() ?? "") : "";
+                    if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                    {
+                        return Fail(cmd.CallId, "SCRIPT_FILE_NOT_FOUND", "fatal", $"C# script file not found: '{filePath}'.");
+                    }
+                    var fileCode = File.ReadAllText(filePath, Encoding.UTF8);
+
+                    object? specObj = null;
+                    if (root.TryGetProperty("spec", out var sp) && sp.ValueKind != JsonValueKind.Null && sp.ValueKind != JsonValueKind.Undefined)
+                    {
+                        specObj = sp.Clone();
+                    }
+                    else if (root.TryGetProperty("specPath", out var spPathProp))
+                    {
+                        var spPath = spPathProp.GetString() ?? "";
+                        if (!string.IsNullOrWhiteSpace(spPath))
+                        {
+                            if (!File.Exists(spPath))
+                            {
+                                return Fail(cmd.CallId, "SPEC_FILE_NOT_FOUND", "fatal", $"Spec file not found: '{spPath}'.");
+                            }
+                            using var spDoc = JsonDocument.Parse(File.ReadAllText(spPath, Encoding.UTF8));
+                            specObj = spDoc.RootElement.Clone();
+                        }
+                    }
+
+                    var mergedJson = JsonSerializer.Serialize(new
+                    {
+                        code = fileCode,
+                        args = root.TryGetProperty("args", out var argsEl) ? (object)argsEl.Clone() : new { },
+                        spec = specObj,
+                        transactionMode = root.TryGetProperty("transactionMode", out var tm) ? tm.GetString() : "auto",
+                        transactionName = root.TryGetProperty("transactionName", out var tn) ? tn.GetString() : null,
+                        dialogPolicy,
+                        failurePolicy = root.TryGetProperty("failurePolicy", out var flp) ? flp.GetString() : "resolve"
+                    });
+                    using var mergedDoc = JsonDocument.Parse(mergedJson);
+                    return CSharpRunner.Execute(uiApp, targetDoc, cmd.CallId, mergedDoc.RootElement, cmd.DryRun, () => _blockedDialogId, ct);
+                }
+
+                return CSharpRunner.Execute(uiApp, targetDoc, cmd.CallId, root, cmd.DryRun, () => _blockedDialogId, ct);
             }
 
             var doc = ResolveDocument(uiApp, cmd.DocumentKey) ?? uiApp.ActiveUIDocument?.Document;
